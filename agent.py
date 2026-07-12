@@ -1,0 +1,343 @@
+"""
+The agent core.
+
+Loop:
+  1. Given a plain-English business question + the schema description
+     + recent conversation context, ask the LLM to write a SQLite query.
+  2. Execute it.
+  3. If it errors, feed the exact error message back to the LLM and ask
+     it to fix the query (self-correction). Capped at MAX_ATTEMPTS tries.
+  4. Once a query succeeds, hand the question + SQL + result rows back
+     to the LLM and ask for a plain-English business answer.
+
+Two additions on top of the core loop:
+  - PERSISTENT CACHE (cache.json): before doing any of the above, check
+    whether this exact question has been answered before. If so, return
+    the saved answer instantly with zero LLM calls. This matters most
+    when rehearsing the same demo questions repeatedly before an
+    interview — first run costs tokens, every rehearsal after is free
+    and instant.
+  - SESSION MEMORY: the last few question/answer pairs from this run
+    are passed as context, so a follow-up like "break that down by
+    state instead" can be understood without repeating everything.
+
+Every step is logged into a `trace` list so the reasoning process can be
+displayed, not just the final answer — this is what makes it demonstrably
+"agentic" rather than a single LLM call.
+"""
+
+import os
+import re
+import json
+import sqlite3
+from pathlib import Path
+from openai import OpenAI
+from schema import SCHEMA_DESCRIPTION
+
+MODEL = "llama-3.3-70b-versatile"
+DB_PATH = "olist.db"
+MAX_ATTEMPTS = 3
+CACHE_PATH = Path("cache.json")
+MAX_MEMORY_TURNS = 3  # how many recent Q&A pairs to keep as context
+
+client = OpenAI(
+    api_key=os.environ.get("GROQ_API_KEY"),
+    base_url="https://api.groq.com/openai/v1",
+)
+
+
+# ---------------------------------------------------------------------
+# Persistent cache — the "external memory" layer
+# ---------------------------------------------------------------------
+
+def normalize_question(q: str) -> str:
+    """Collapse whitespace/case so near-identical phrasing hits the same cache entry."""
+    return " ".join(q.lower().strip().split())
+
+
+def load_cache() -> dict:
+    if CACHE_PATH.exists():
+        try:
+            return json.loads(CACHE_PATH.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def save_cache(cache: dict):
+    CACHE_PATH.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+
+
+def clear_cache():
+    """Wipes the entire cache — use if you find a bad/incorrect cached answer
+    and want to start clean rather than manually editing cache.json."""
+    if CACHE_PATH.exists():
+        CACHE_PATH.unlink()
+        print("Cache cleared.")
+    else:
+        print("No cache file exists yet — nothing to clear.")
+
+
+def clear_cache_entry(question: str):
+    """Removes just one question from the cache, e.g. after spotting it gave
+    a wrong answer, without wiping everything else you've already verified."""
+    cache = load_cache()
+    key = normalize_question(question)
+    if key in cache:
+        del cache[key]
+        save_cache(cache)
+        print(f"Removed cached entry for: {question}")
+    else:
+        print("That question wasn't in the cache.")
+
+
+# ---------------------------------------------------------------------
+# LLM calls
+# ---------------------------------------------------------------------
+
+def call_llm(messages, max_tokens=800):
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=messages,
+        max_tokens=max_tokens,
+        temperature=0.1,  # low temperature: we want consistent, correct SQL, not creative variation
+    )
+    return response.choices[0].message.content
+
+
+def extract_sql(llm_output: str) -> str:
+    """Pull SQL out of a ```sql ... ``` fenced block. Falls back to raw output."""
+    match = re.search(r"```sql\s*(.*?)```", llm_output, re.DOTALL | re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    match = re.search(r"```\s*(.*?)```", llm_output, re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    return llm_output.strip()
+
+
+def run_sql(query: str):
+    """Executes a query against the read-only Olist database.
+    Returns (success: bool, result: list[tuple] | error message, columns: list[str])"""
+    try:
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+        cur = conn.cursor()
+        cur.execute(query)
+        columns = [desc[0] for desc in cur.description] if cur.description else []
+        rows = cur.fetchmany(50)  # cap result size — the agent doesn't need 90k rows to reason
+        conn.close()
+        return True, rows, columns
+    except sqlite3.Error as e:
+        return False, str(e), []
+
+
+SQL_SYSTEM_PROMPT = f"""You are a SQL analyst agent for a Brazilian e-commerce marketplace database.
+You write SQLite queries to answer business questions.
+
+{SCHEMA_DESCRIPTION}
+
+RULES:
+- Write ONE SQLite query that answers the question.
+- Always join category_translation when reporting category names (never show raw Portuguese names).
+- Prefer aggregated, LIMIT-ed results (e.g. LIMIT 20) over raw row dumps.
+- Respond with a short one-line reasoning, then the SQL in a ```sql fenced code block.
+- If you previously wrote a query that errored, fix the actual problem — don't repeat the same mistake.
+- If the question refers back to a previous question in the conversation (e.g. "break that
+  down by state", "what about last year"), use the recent conversation context provided to
+  understand what "that" refers to.
+- CRITICAL — multi-dimensional breakdowns: if the question asks to break results down by TWO
+  dimensions at once (e.g. "by category, broken down by state" -> many rows per state), a
+  single flat LIMIT will cut off the result set after just the first group in sort order
+  (e.g. only showing state "AC" because it's alphabetically first), silently hiding every
+  other group. This is a real bug to avoid. Instead:
+    * If you need the top N rows PER GROUP (e.g. worst 3 categories in EACH state), use a
+      window function: ROW_NUMBER() OVER (PARTITION BY <group_column> ORDER BY <metric>) AS rn,
+      wrapped in a subquery, then filter WHERE rn <= N in the outer query.
+    * If you just need ONE summary value per group (e.g. one avg score per state), a flat
+      LIMIT is fine since there's naturally one row per group already.
+  Always sanity-check: would this query's LIMIT cut off entire groups before they appear? If
+  yes, restructure using the window-function pattern above.
+"""
+
+
+def format_memory(conversation_history: list) -> str:
+    """Formats recent Q&A pairs into a short text block for prompt context."""
+    if not conversation_history:
+        return ""
+    recent = conversation_history[-MAX_MEMORY_TURNS:]
+    lines = ["RECENT CONVERSATION (for resolving follow-up references):"]
+    for turn in recent:
+        lines.append(f"Q: {turn['question']}")
+        lines.append(f"A: {turn['answer']}")
+    return "\n".join(lines)
+
+
+def generate_sql(question: str, history: list, conversation_history: list) -> str:
+    """history = (attempted_sql, error_message) pairs from prior FAILED attempts on THIS question.
+    conversation_history = prior (question, answer) pairs from EARLIER questions in this session."""
+    messages = [{"role": "system", "content": SQL_SYSTEM_PROMPT}]
+
+    memory_block = format_memory(conversation_history)
+    user_content = (f"{memory_block}\n\n" if memory_block else "") + f"Business question: {question}"
+
+    if history:
+        user_content += "\n\nPrevious attempts that failed:\n"
+        for i, (sql, error) in enumerate(history, 1):
+            user_content += f"\nAttempt {i} SQL:\n{sql}\nAttempt {i} error:\n{error}\n"
+        user_content += "\nFix the query so it runs successfully."
+
+    messages.append({"role": "user", "content": user_content})
+    return call_llm(messages)
+
+
+ANSWER_SYSTEM_PROMPT = """You are a business analyst presenting findings to a non-technical stakeholder.
+Given a business question, the SQL query used, and the raw result rows, write a clear,
+concise answer (3-6 sentences). Cite specific numbers from the results. Do not mention SQL,
+databases, or tables in your answer — speak in business terms only.
+
+IMPORTANT: This data is from a BRAZILIAN marketplace. Any two-letter state codes
+(e.g. AL, SP, RJ, MG, BA, PR, RS, PE, CE, PA, SC, GO, MA, PB, ES, PI, RN, MT, MS,
+DF, SE, AM, RO, TO, AC, AP, RR) are Brazilian states, NEVER US states. For example
+AL = Alagoas (Brazil), not Alabama. Do not translate or reinterpret them as US
+locations under any circumstances. If you're unsure of a full state name, just
+refer to it by its code (e.g. "state AL") rather than guessing a country.
+
+IMPORTANT — review_score direction: review_score ranges 1-5, where 1 means the
+customer was very DISSATISFIED (worst possible experience) and 5 means very
+SATISFIED (best possible experience). A score of 1.0 or 2.0 is BAD, not good —
+never describe a low score as "high satisfaction" or "the highest score." Before
+writing your answer, check the SQL's ORDER BY / ROW_NUMBER direction: if it sorts
+ascending (lowest score first) to find the WORST performers, describe the results
+as the worst-performing items, not the best, even though they appear "first" or
+"top" in the ranked list. "Top of a worst-first ranking" means "most problematic,"
+not "best."
+"""
+
+
+def generate_answer(question: str, sql: str, columns: list, rows: list) -> str:
+    result_str = f"Columns: {columns}\nRows: {rows}"
+    messages = [
+        {"role": "system", "content": ANSWER_SYSTEM_PROMPT},
+        {"role": "user", "content": f"Question: {question}\n\nSQL used:\n{sql}\n\nResult:\n{result_str}"},
+    ]
+    return call_llm(messages, max_tokens=400)
+
+
+def answer_question(question: str, conversation_history: list = None, use_cache: bool = True) -> dict:
+    """Runs the full agent loop. Returns a dict with the trace and final answer.
+    conversation_history: list of {"question": ..., "answer": ...} from earlier in this session.
+    use_cache: if True, checks/writes the persistent cache (skips LLM entirely on a hit)."""
+    conversation_history = conversation_history or []
+    cache = load_cache() if use_cache else {}
+    cache_key = normalize_question(question)
+
+    if use_cache and cache_key in cache:
+        cached_result = cache[cache_key]
+        cached_result["cached"] = True
+        return cached_result
+
+    trace = []
+    history = []
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        llm_output = generate_sql(question, history, conversation_history)
+        sql = extract_sql(llm_output)
+
+        trace.append({
+            "attempt": attempt,
+            "llm_reasoning": llm_output,
+            "sql": sql,
+        })
+
+        success, result, columns = run_sql(sql)
+
+        if success:
+            trace[-1]["status"] = "success"
+            trace[-1]["result_preview"] = result[:5]
+            answer = generate_answer(question, sql, columns, result)
+            final_result = {
+                "question": question,
+                "trace": trace,
+                "final_sql": sql,
+                "answer": answer,
+                "attempts_needed": attempt,
+                "cached": False,
+            }
+            if use_cache:
+                cache[cache_key] = final_result
+                save_cache(cache)
+            return final_result
+        else:
+            trace[-1]["status"] = "error"
+            trace[-1]["error"] = result
+            history.append((sql, result))
+
+    # Exhausted all attempts without success — NOT cached, so a future
+    # retry (e.g. after a prompt/schema fix) gets a fresh attempt.
+    return {
+        "question": question,
+        "trace": trace,
+        "final_sql": None,
+        "answer": f"I wasn't able to write a working query after {MAX_ATTEMPTS} attempts. "
+                  f"Last error: {history[-1][1]}",
+        "attempts_needed": MAX_ATTEMPTS,
+        "cached": False,
+    }
+
+
+if __name__ == "__main__":
+    # Interactive multi-question session so memory/cache actually matter.
+    print("Business Analyst Agent — ask questions, type 'quit' to exit.")
+    print("Commands: 'clear cache' wipes all cached answers.")
+    print("          'forget: <question>' removes just one cached answer (e.g. if it was wrong).")
+    print("          'fresh: <question>' re-answers a question from scratch, ignoring any cached hit,")
+    print("                              and overwrites the cache with the new (corrected) result.\n")
+    conversation_history = []
+
+    while True:
+        q = input("Ask a business question (or 'quit'): ").strip()
+        if q.lower() in ("quit", "exit"):
+            break
+        if not q:
+            continue
+
+        if q.lower() == "clear cache":
+            clear_cache()
+            continue
+
+        if q.lower().startswith("forget:"):
+            clear_cache_entry(q[len("forget:"):].strip())
+            continue
+
+        force_fresh = q.lower().startswith("fresh:")
+        if force_fresh:
+            q = q[len("fresh:"):].strip()
+
+        result = answer_question(q, conversation_history=conversation_history, use_cache=not force_fresh)
+
+        # Even when forcing a fresh answer, save the corrected result into the
+        # cache so the bad old answer (if there was one) gets overwritten.
+        if force_fresh and not result.get("cached"):
+            cache = load_cache()
+            cache[normalize_question(q)] = {k: v for k, v in result.items() if k != "cached"}
+            save_cache(cache)
+
+        if result.get("cached"):
+            print("\n[CACHE HIT — no LLM calls made]")
+        else:
+            print("\n" + "=" * 60)
+            print("REASONING TRACE")
+            print("=" * 60)
+            for step in result["trace"]:
+                print(f"\n--- Attempt {step['attempt']} ({step['status']}) ---")
+                print(step["sql"])
+                if step["status"] == "error":
+                    print(f"ERROR: {step['error']}")
+
+        print("\n" + "=" * 60)
+        print("FINAL ANSWER")
+        print("=" * 60)
+        print(result["answer"])
+        print()
+
+        conversation_history.append({"question": q, "answer": result["answer"]})
