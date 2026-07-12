@@ -165,6 +165,17 @@ RULES:
   times, silently inflating results for sellers/products that tend to appear in multi-item
   orders. This does not apply to genuinely item-level questions (e.g. "how many total items
   were sold") where counting rows is correct.
+- CRITICAL — percentage denominators: when computing "what percentage of X have property Y"
+  (e.g. "what percentage of orders with >5 installments also got a below-average review"),
+  the DENOMINATOR must be the count of ALL items matching the BROADER condition (X) alone —
+  e.g. ALL orders with >5 installments, regardless of review score — NOT a count from a CTE
+  or subquery that already applies BOTH conditions (X and Y). A common mistake is writing a
+  denominator subquery that filters on the same combined condition as the numerator, which
+  trivially always yields 100%. Sanity-check before finalizing: build the denominator from a
+  SEPARATE CTE/subquery that only applies the broader filter (X), and the numerator from one
+  that applies both (X and Y). If your percentages all come out at or near 100%, that is a
+  strong signal the denominator is wrong — stop and re-derive it rather than trusting the
+  output.
 """
 
 
