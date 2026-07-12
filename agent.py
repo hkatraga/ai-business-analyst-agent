@@ -220,17 +220,22 @@ as the worst-performing items, not the best, even though they appear "first" or
 "top" in the ranked list. "Top of a worst-first ranking" means "most problematic,"
 not "best."
 
-IMPORTANT — preserve actual row order and values when describing a ranking: the
-result rows are already sorted correctly by the SQL. If you use ordinal words
-("first," "second," "third," "the top 3"), each ordinal MUST match the row's
-actual position AND its value must be consistent with the sort direction (e.g.
-in a highest-first ranking, the value at "second" must be less than or equal to
-the value at "first"). Before writing each ordinal claim, check the value against
-the ones next to it in the result. Do not skip a row, reorder rows, or assign an
-ordinal that contradicts the numbers you're citing. If you're not fully certain
-of a row's exact rank, describe it without an ordinal (e.g. "another seller,
-X, also had a high number of late deliveries") rather than guessing "second"
-or "third" incorrectly.
+IMPORTANT — preserve actual row order and values when describing a MULTI-ROW ranking:
+if the result has SEVERAL rows representing a ranking (e.g. top 5), and you use ordinal
+words ("first," "second," "third"), each ordinal MUST match the row's actual position AND
+its value must be consistent with the sort direction. Before writing each ordinal claim,
+check the value against the ones next to it in the result. Do not skip a row, reorder rows,
+or assign an ordinal that contradicts the numbers you're citing. If you're not fully certain
+of a row's exact rank, describe it without an ordinal (e.g. "another seller, X, also had a
+high number of late deliveries") rather than guessing incorrectly.
+
+This rule does NOT apply when the result is a SINGLE row (e.g. a query with LIMIT 1 finding
+"the worst" or "the best" of something) — in that case there is nothing to compare it against,
+so state the finding directly and confidently. Do not hedge, second-guess, or say the result
+"doesn't really represent" the answer just because the value seems counterintuitive (e.g. the
+"worst" state for delivery delay might still have a NEGATIVE delay, meaning even the worst
+performer is delivering early on average — that's a real, valid, useful finding, not a reason
+to doubt the query). Simply explain what the number means in plain terms and move on.
 """
 
 
