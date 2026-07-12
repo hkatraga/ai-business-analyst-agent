@@ -1,0 +1,13 @@
+# The database is built automatically from data/*.csv on first run —
+# never commit it (it's 168MB, over GitHub's 100MB file limit anyway).
+olist.db
+
+# Local answer cache — personal/session-specific, not part of the source.
+cache.json
+
+# Python
+__pycache__/
+*.pyc
+
+# Local env files if you ever create one
+.env

@@ -305,7 +305,11 @@ def answer_question(question: str, conversation_history: list = None, use_cache:
 
         if success:
             trace[-1]["status"] = "success"
-            trace[-1]["result_preview"] = result[:5]
+            # Stored for both display and verification. 30 rows (not just 5) so
+            # the verifier's uniformity check (bug #8 pattern) has real coverage
+            # of multi-row results, not just whatever happens to be first.
+            trace[-1]["result_preview"] = result[:30]
+            trace[-1]["columns"] = columns
             answer = generate_answer(question, sql, columns, result)
             final_result = {
                 "question": question,
