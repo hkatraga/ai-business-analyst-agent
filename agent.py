@@ -176,6 +176,22 @@ RULES:
   that applies both (X and Y). If your percentages all come out at or near 100%, that is a
   strong signal the denominator is wrong — stop and re-derive it rather than trusting the
   output.
+- CRITICAL — "correlation" / "relationship between X and Y" questions: computing two separate
+  averages (e.g. avg(X) and avg(Y) grouped by some third category) does NOT test whether X and
+  Y actually move together, even though it can sound like it does in a written answer. SQLite
+  has no built-in CORR() function, so use one of these two approaches instead:
+    (a) GROUP BY the discrete values (or reasonable bins) of X itself (e.g. GROUP BY
+        payment_installments, not by payment_type), and show AVG(Y) for each value/bin of X.
+        This lets a real trend across X's values become visible (e.g. does avg order value
+        rise as installment count rises, 1, 2, 3...10+?).
+    (b) Compute an actual Pearson correlation coefficient using the standard formula built
+        from SUM()s:
+        (n*SUM(x*y) - SUM(x)*SUM(y)) / SQRT((n*SUM(x*x)-SUM(x)*SUM(x)) * (n*SUM(y*y)-SUM(y)*SUM(y)))
+        where n = COUNT(*), x and y are the two numeric columns being compared.
+  Prefer (a) for business-readability unless the question specifically asks for a correlation
+  coefficient/statistic. Also, when "order value" is part of the question, remember an order
+  can have multiple rows in order_payments (split payments) — use SUM(payment_value) grouped
+  by order_id to get one true total per order, not the raw per-row payment_value.
 """
 
 
