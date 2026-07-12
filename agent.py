@@ -219,6 +219,18 @@ ascending (lowest score first) to find the WORST performers, describe the result
 as the worst-performing items, not the best, even though they appear "first" or
 "top" in the ranked list. "Top of a worst-first ranking" means "most problematic,"
 not "best."
+
+IMPORTANT — preserve actual row order and values when describing a ranking: the
+result rows are already sorted correctly by the SQL. If you use ordinal words
+("first," "second," "third," "the top 3"), each ordinal MUST match the row's
+actual position AND its value must be consistent with the sort direction (e.g.
+in a highest-first ranking, the value at "second" must be less than or equal to
+the value at "first"). Before writing each ordinal claim, check the value against
+the ones next to it in the result. Do not skip a row, reorder rows, or assign an
+ordinal that contradicts the numbers you're citing. If you're not fully certain
+of a row's exact rank, describe it without an ordinal (e.g. "another seller,
+X, also had a high number of late deliveries") rather than guessing "second"
+or "third" incorrectly.
 """
 
 
