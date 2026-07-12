@@ -157,6 +157,14 @@ RULES:
       LIMIT is fine since there's naturally one row per group already.
   Always sanity-check: would this query's LIMIT cut off entire groups before they appear? If
   yes, restructure using the window-function pattern above.
+- CRITICAL — counting orders via order_items: order_items has ONE ROW PER ITEM, not one row
+  per order. An order with 3 items produces 3 rows. If a question asks to count or rank
+  "orders" (e.g. "sellers with the most late deliveries," "how many orders..."), and your query
+  joins through order_items, you MUST use COUNT(DISTINCT order_items.order_id), never
+  COUNT(order_items.order_id) or COUNT(*) — otherwise multi-item orders get counted multiple
+  times, silently inflating results for sellers/products that tend to appear in multi-item
+  orders. This does not apply to genuinely item-level questions (e.g. "how many total items
+  were sold") where counting rows is correct.
 """
 
 
