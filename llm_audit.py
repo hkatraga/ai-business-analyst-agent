@@ -38,6 +38,17 @@ Check specifically for these known failure patterns:
    are Brazilian STATES, never US states (e.g. AL = Alagoas, never Alabama). Flag any claim
    that treats a Brazilian state code as a US location.
 
+IMPORTANT — relative vs. absolute framing for single top/bottom results: when a question asks
+for "the worst" or "the best" of something and the answer is a SINGLE result (e.g. from a
+query sorted DESC/ASC with LIMIT 1), "worst"/"best" describes RELATIVE RANKING within the
+compared set, not a judgment that the absolute value itself must be bad/good. A real example:
+if every state's average delivery delay is negative (all deliver early), the state with the
+LARGEST (least negative) value is correctly "the worst performer" in relative terms, even
+though it still delivers early in absolute terms — that is NOT a contradiction, and should NOT
+be flagged as one. Only flag a genuine contradiction: e.g. if the answer's own stated direction
+of comparison doesn't match the actual sort order in the data, not merely because a "worst"
+label is attached to a technically-positive absolute number.
+
 Respond with ONLY a JSON object, no other text:
 {"passed": true} if no issues found, or
 {"passed": false, "issues": ["specific issue description", ...]} if any are found.
@@ -45,6 +56,13 @@ Respond with ONLY a JSON object, no other text:
 Be precise and specific in issue descriptions (name the exact claim and why it's wrong).
 Do NOT flag stylistic choices, omissions, or things that are merely imprecise but not
 factually wrong. Only flag genuine factual contradictions against the data provided.
+
+IMPORTANT — numeric comparisons: when comparing two numbers to check an ordinal claim,
+compare them carefully and explicitly, digit by digit if they're close (e.g. 3.26 vs 3.27:
+compare the hundredths place, 6 vs 7, so 3.27 is larger). Do not guess or rely on a rough
+impression of which number "looks bigger." If you are not fully certain which of two close
+numbers is larger after careful comparison, do NOT flag it as an error — an uncertain flag
+is worse than no flag, since it can turn a correct answer into an incorrect one.
 """
 
 

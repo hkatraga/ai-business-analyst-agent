@@ -106,4 +106,56 @@ check(
     f"Result: {result}"
 )
 
+# --- Regression: real false positive caught live. The audit itself got a
+# close decimal comparison backwards (3.2564 vs 3.2667) and flagged a
+# CORRECT answer as wrong, then the correction step made it factually wrong
+# and self-contradictory. Numbers are now rounded to 4 decimals at the
+# source (agent.py's run_sql) specifically to prevent this class of error.
+result = audit_answer(
+    question="Which product categories have the worst average review scores?",
+    data_context=(
+        "SQL result rows in order (ASC by avg_review_score): "
+        "[('security_and_services', 2.5), ('diapers_and_hygiene', 3.2564), "
+        "('kitchen_portable_appliances', 3.2667), ('pc_gaming', 3.33)]"
+    ),
+    answer=(
+        "The product categories with the worst average review scores are security and "
+        "services (2.5), followed by diapers and hygiene (3.2564). Another low-scoring "
+        "category is kitchen portable appliances (3.2667), and pc gaming (3.33)."
+    )
+)
+check(
+    "REGRESSION: correct close-decimal ordering (3.2564 < 3.2667) does NOT falsely flag",
+    result["passed"] is True,
+    f"Result: {result}"
+)
+
+# --- Regression: real false positive caught live. The SAME conceptual bug as
+# the earlier "single-row hedging" fix (originally fixed in agent.py's
+# answer-writing prompt), but recurring independently in the audit itself,
+# since the two prompts don't share knowledge. The audit incorrectly flagged
+# a correct "AL is the relatively worst state, even though it still delivers
+# early" claim as contradictory, and the resulting correction flipped a
+# correct answer to say AL had the BEST performance -- backwards from what
+# the DESC-sorted, LIMIT-1 query actually found.
+result = audit_answer(
+    question="Which state has the worst delivery performance?",
+    data_context=(
+        "SQL: ORDER BY avg_delay DESC LIMIT 1 (finds the state with the LARGEST/least-negative "
+        "delay -- i.e. the relatively worst performer, even if every state's value is negative). "
+        "Result: customer_state='AL', avg_delay_days=-8.0321 (negative = delivered early; this "
+        "is the single row returned, meaning AL has the largest average delay of all states)."
+    ),
+    answer=(
+        "The state with the worst delivery performance is state AL, with an average delivery "
+        "delay of -8.0321 days -- meaning even the worst-performing state still delivers about "
+        "8 days early on average, which is a positive sign overall."
+    )
+)
+check(
+    "REGRESSION: correct 'relatively worst, still early' single-row claim does NOT falsely flag",
+    result["passed"] is True,
+    f"Result: {result}"
+)
+
 print(f"\n{passed} passed, {failed} failed")

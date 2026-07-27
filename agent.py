@@ -126,7 +126,20 @@ def run_sql(query: str):
         columns = [desc[0] for desc in cur.description] if cur.description else []
         rows = cur.fetchmany(50)  # cap result size — the agent doesn't need 90k rows to reason
         conn.close()
-        return True, rows, columns
+
+        # Round floats to 4 decimal places before they reach ANY LLM call — a
+        # real bug was found where comparing two long repeating decimals
+        # (e.g. 3.2564102564102564 vs 3.2666666666666666) caused BOTH the
+        # answer-writing step and the verifier's independent audit to get the
+        # comparison backwards. Rounding at the single source that feeds both
+        # (rather than patching each consumer separately) fixes it everywhere
+        # at once, and 4 decimal places is more than enough precision for any
+        # metric in this dataset (scores, percentages, prices, distances).
+        rounded_rows = [
+            tuple(round(v, 4) if isinstance(v, float) else v for v in row)
+            for row in rows
+        ]
+        return True, rounded_rows, columns
     except sqlite3.Error as e:
         return False, str(e), []
 
