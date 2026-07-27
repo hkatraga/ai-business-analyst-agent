@@ -84,14 +84,39 @@ def check_order_items_overcounting(sql: str) -> list:
     return issues
 
 
+def _group_col_entity_key(col: str) -> str:
+    """Best-effort guess at 'which entity does this GROUP BY column describe'.
+    Prefers the table alias/qualifier (e.g. 's' in 's.seller_state'). Falls
+    back to the column name's first underscore-separated token (e.g.
+    'seller' in 'seller_state') when no qualifier is present, so unqualified
+    SQL is still handled."""
+    col = col.strip()
+    if "." in col:
+        return col.split(".")[0].strip()
+    return col.split("_")[0].strip()
+
+
 def check_flat_limit_on_grouped_ranking(sql: str) -> list:
     """Bug #3 pattern: a query that GROUPs BY one column (e.g. state) but also
-    ranks/breaks down BY A SECOND dimension (e.g. category) needs a per-group
-    limit (ROW_NUMBER() OVER PARTITION BY...), not one flat LIMIT — otherwise
-    the first group alphabetically/numerically consumes the entire limit and
-    every other group is silently invisible. This is a heuristic: it flags
-    when a query GROUPs BY two+ columns AND has a flat LIMIT with no PARTITION
-    BY / ROW_NUMBER present, which is exactly the shape that caused bug #3."""
+    ranks/breaks down BY A SECOND, INDEPENDENT dimension (e.g. category) needs
+    a per-group limit (ROW_NUMBER() OVER PARTITION BY...), not one flat LIMIT —
+    otherwise the first group alphabetically/numerically consumes the entire
+    limit and every other group is silently invisible. This is a heuristic: it
+    flags when a query GROUPs BY two+ columns from DIFFERENT entities AND has
+    a flat LIMIT with no PARTITION BY / ROW_NUMBER present, which is exactly
+    the shape that caused bug #3.
+
+    IMPORTANT — same-entity columns are NOT a multi-dimension breakdown.
+    Grouping by e.g. `s.seller_id, s.seller_city, s.seller_state` is really
+    just grouping by "seller" — city/state are descriptive attributes of one
+    seller, not an independent second ranking dimension. A real false
+    positive caught live: a top-sellers query grouped by seller_id plus its
+    city/state (to display them), got flagged as if it needed a per-state
+    breakdown, and the "corrected" answer added an unwarranted hedge implying
+    the ranking was incomplete. This function now checks whether the GROUP BY
+    columns share a table qualifier (or name prefix, if unqualified) — if
+    they all point to the same entity, it's a single-dimension ranking and a
+    flat LIMIT is correct."""
     sql_lower = sql.lower()
     if "row_number" in sql_lower or "partition by" in sql_lower:
         return []  # already using the correct per-group pattern
@@ -110,12 +135,21 @@ def check_flat_limit_on_grouped_ranking(sql: str) -> list:
     if group_by_matches and has_flat_limit:
         last_group_by = group_by_matches[-1]
         group_cols = [c.strip() for c in last_group_by.group(1).split(",") if c.strip()]
+
         if len(group_cols) >= 2:
+            entity_keys = {_group_col_entity_key(c) for c in group_cols}
+            if len(entity_keys) < 2:
+                # All GROUP BY columns describe the same entity (same table
+                # alias, or same name prefix) — this is a single-dimension
+                # ranking, not a per-group breakdown. A flat LIMIT is correct.
+                return []
+
             issues = [
-                f"Query's final GROUP BY has {len(group_cols)} columns ({', '.join(group_cols)}) but uses a "
-                f"flat LIMIT with no ROW_NUMBER()/PARTITION BY. If this is meant to show a "
-                f"breakdown across multiple groups (e.g. top items PER state), a flat LIMIT will "
-                f"let the first group alone consume the entire limit, hiding every other group."
+                f"Query's final GROUP BY has {len(group_cols)} columns ({', '.join(group_cols)}) "
+                f"spanning what look like different entities/dimensions, but uses a flat LIMIT "
+                f"with no ROW_NUMBER()/PARTITION BY. If this is meant to show a breakdown across "
+                f"multiple groups (e.g. top items PER state), a flat LIMIT will let the first "
+                f"group alone consume the entire limit, hiding every other group."
             ]
             return issues
     return []

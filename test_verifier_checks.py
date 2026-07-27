@@ -67,7 +67,7 @@ GROUP BY c.customer_state, ct.product_category_name_english
 ORDER BY c.customer_state, avg_score ASC LIMIT 20
 """
 issues = check_flat_limit_on_grouped_ranking(bug3_sql)
-check("Bug #3 (flat LIMIT on 2-column GROUP BY) is caught", len(issues) == 1)
+check("Bug #3 (flat LIMIT on 2-column GROUP BY, different entities) is caught", len(issues) == 1)
 
 # Clean case: the actual FIXED version using ROW_NUMBER/PARTITION BY should NOT flag
 bug3_fixed_sql = """
@@ -117,6 +117,38 @@ SELECT region, sales_growth FROM sales_growth ORDER BY sales_growth DESC LIMIT 1
 """
 issues = check_flat_limit_on_grouped_ranking(multi_cte_sql)
 check("REGRESSION: multi-CTE query with unrelated early 2-col GROUP BY does NOT falsely flag", len(issues) == 0)
+
+# Regression test: a real false positive caught live on 2026-07-27. A
+# top-sellers query grouped by seller_id + seller_city + seller_state — all
+# describing ONE entity (the seller) via the same table alias `s` — was
+# wrongly flagged as if it needed a per-state breakdown with ROW_NUMBER/
+# PARTITION BY. The "corrected" answer then added an unwarranted hedge
+# implying the ranking was incomplete, when the query (and answer) were
+# correct as-is: the question asked for one flat ranked list of sellers,
+# not a per-state breakdown, and city/state here are just descriptive
+# attributes of the seller being displayed, not a second ranking dimension.
+same_entity_sql = """
+SELECT s.seller_id, s.seller_city, s.seller_state, COUNT(DISTINCT oi.order_id) AS num_delayed_orders
+FROM sellers s
+JOIN order_items oi ON s.seller_id = oi.seller_id
+JOIN orders o ON oi.order_id = o.order_id
+WHERE o.order_delivered_customer_date > o.order_estimated_delivery_date
+GROUP BY s.seller_id, s.seller_city, s.seller_state
+ORDER BY num_delayed_orders DESC LIMIT 20
+"""
+issues = check_flat_limit_on_grouped_ranking(same_entity_sql)
+check("REGRESSION: same-entity GROUP BY (seller_id+city+state) does NOT falsely flag", len(issues) == 0)
+
+# Sanity check: genuinely different entities/dimensions, even WITHOUT table
+# aliases, should still be caught (falls back to comparing name prefixes).
+different_unqualified_sql = """
+SELECT customer_state, product_category_name, COUNT(*) AS n
+FROM some_view
+GROUP BY customer_state, product_category_name
+ORDER BY n DESC LIMIT 10
+"""
+issues = check_flat_limit_on_grouped_ranking(different_unqualified_sql)
+check("Different entities without aliases (state + category) still caught", len(issues) == 1)
 
 # --- Bug #10-adjacent: implausible prediction probability ---
 issues = check_prediction_plausibility(0.75, [], "Some answer text.")
